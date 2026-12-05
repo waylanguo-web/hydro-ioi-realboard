@@ -105,6 +105,16 @@ body {
 .ac {
     background-color: #009c00;
 }
+.ioi-partial {
+    background-color: #ad6600;
+    color: #fff;
+}
+.rank-list-item .problems .ioi-result {
+    min-width: 95px;
+    padding-inline: 6px;
+    white-space: nowrap;
+    width: auto;
+}
 .failed, .WA, .wa, .re {
     background-color: #dd514c;
 }
@@ -152,4 +162,4 @@ body {
     from { background-color: #3c6ef6 }
     50% { background-color: #7699ea }
     to { background-color: #3c6ef6 }
-} 
+}

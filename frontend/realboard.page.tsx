@@ -23,7 +23,7 @@
 
 import { addPage, NamedPage, React, ReactDOM } from '@hydrooj/ui-default';
 import { animated, easings, useSprings, useTransition } from '@react-spring/web';
-import { ResolverInput } from '../interface';
+import type { IoiBoardUpdate, ResolverInput } from '../interface';
 
 declare const $: any;
 
@@ -39,6 +39,14 @@ const sharedState = {
 };
 
 const isACM = (rule: string) => ['acm', 'icpc'].includes(rule?.toLowerCase() || 'acm');
+const isIoi = (rule: string) => rule === 'ioi';
+
+function ioiProblemStatus(score?: number, verdict?: string) {
+  if (verdict === 'AC') return 'ac';
+  if (score > 0) return 'ioi-partial';
+  if (score === undefined) return 'untouched';
+  return verdict === 'CE' || verdict === 'SE' || verdict === 'IGN' ? 'ce' : 'failed';
+}
 
 function status(problem, rule: string, verdict?: string) {
   if (!problem) return 'untouched';
@@ -104,7 +112,7 @@ function processRank(teams, rule: string) {
 }
 
 function TeamItem({ team, style, data, ...props }) {
-  const teamInfo = data.teams.find((idx) => idx.id === team.id);
+  const teamInfo = team.teamInfo || data.teams.find((idx) => idx.id === team.id);
   const [blinkState, setBlinkState] = React.useState(false);
   
   // 闪烁效果
@@ -120,6 +128,19 @@ function TeamItem({ team, style, data, ...props }) {
   // 获取题目状态样式
   const getProblemStatus = (problemId) => {
     const problemStatus = team.problems.find((idx) => idx.id === problemId);
+    if (isIoi(data.rule)) {
+      if (problemId === team.submissionProblem) {
+        if (team.isPending) return { className: `pnd item ${blinkState ? 'blink' : ''}`, text: 'PND' };
+        if (team.submissionVerdict === 'FROZEN') return { className: 'frozen item', text: 'FROZEN' };
+        const verdict = team.submissionVerdict;
+        const score = team.submissionScore;
+        return { className: `${ioiProblemStatus(score, verdict)} ioi-result item`, text: `${score} · ${verdict}` };
+      }
+      return {
+        className: `${ioiProblemStatus(problemStatus?.score, problemStatus?.verdict)} item`,
+        text: problemStatus?.score ?? data.problems.find((problem) => problem.id === problemId)?.name,
+      };
+    }
     
     // 如果是当前提交的题目
     if (problemId === team.submissionProblem) {
@@ -180,7 +201,7 @@ function TeamItem({ team, style, data, ...props }) {
       </div>
     </div>
     <div className="solved">{team.score}</div>
-    <div className="penalty" style={{ display: isACM(data.rule) ? '' : 'none' }}>{team.penalty}</div>
+    <div className="penalty" style={{ display: isACM(data.rule) || isIoi(data.rule) ? '' : 'none' }}>{team.penalty}</div>
   </animated.div>;
 }
 
@@ -192,6 +213,7 @@ function RealboardMain({ data, initialTeams }) {
   const [allTeams, setAllTeams] = React.useState(baseTeams);
   const [connectionStatus, setConnectionStatus] = React.useState('connecting');
   const [processedSubmissions, setProcessedSubmissions] = React.useState(new Set());
+  const ioiSubmissions = React.useRef(new Map<string, string>());
 
   const shouldShowSubmission = React.useCallback((submission, processedSet) => {
     const submissionId = submission.id;
@@ -299,6 +321,32 @@ function RealboardMain({ data, initialTeams }) {
   }, [allTeams, data.frozen, data.rule, updateTeamsWithSubmission]);
 
   const handleWebSocketMessage = React.useCallback((msg) => {
+    if (isIoi(data.rule)) {
+      if (msg.type !== 'ioi-update') return;
+      const sub: IoiBoardUpdate = msg.data;
+      const state = `${sub.phase}:${sub.verdict ?? ''}:${sub.score ?? ''}`;
+      if (ioiSubmissions.current.get(sub.id) === state) return;
+      ioiSubmissions.current.set(sub.id, state);
+
+      const item = {
+        ...sub.team,
+        teamInfo: sub.team,
+        fadeKey: Math.random(),
+        createdAt: Date.now(),
+        submissionId: sub.id,
+        submissionProblem: sub.problem,
+        submissionVerdict: sub.phase === 'frozen' ? 'FROZEN' : sub.verdict,
+        submissionScore: sub.score,
+        isPending: sub.phase === 'pending',
+      };
+      if (item.isPending) setPendingAQueue(q => [...q, item]);
+      else {
+        setBStageQueue(q => [...q, item].slice(-MAX_QUEUE));
+        setSingleStageQueue(q => q.filter(entry => entry.submissionId !== sub.id));
+        setPendingAQueue(q => q.filter(entry => entry.submissionId !== sub.id));
+      }
+      return;
+    }
     if (msg.type !== 'update') return;
 
     const sub = msg.data;
@@ -323,7 +371,7 @@ function RealboardMain({ data, initialTeams }) {
         }
         return new Set(prev).add(key);
     });
-  }, [createDisplayItem, updateTeamsWithSubmission]);
+  }, [data.rule, createDisplayItem, updateTeamsWithSubmission]);
 
   React.useEffect(() => {
     const UiContext = (window as any).UiContext;
@@ -334,11 +382,16 @@ function RealboardMain({ data, initialTeams }) {
     }
 
     let sock;
+    let disposed = false;
     async function initWebSocket() {
       try {
         const { Socket } = await import('@hydrooj/ui-default');
+        if (disposed) return;
         sock = new Socket(UiContext.ws_prefix + UiContext.socketUrl, false, true);
-        sock.on('open', () => setConnectionStatus('connected'));
+        sock.on('open', () => {
+          if (isIoi(data.rule)) sock.send(JSON.stringify({ type: 'ioi-sync' }));
+          setConnectionStatus('connected');
+        });
         sock.on('close', () => setConnectionStatus('disconnected'));
         sock.on('message', (_, data) => {
           try {
@@ -356,9 +409,10 @@ function RealboardMain({ data, initialTeams }) {
     initWebSocket();
 
     return () => {
+      disposed = true;
       sock?.close();
     };
-  }, [handleWebSocketMessage]);
+  }, [data.rule, handleWebSocketMessage]);
 
   React.useEffect(() => {
     if (pendingAQueue.length > 0 && singleStageQueue.length === 0) {
@@ -430,7 +484,8 @@ export function start(data: ResolverInput) {
   
   if (!isACM(data.rule)) {
     $('.header .solved').text('Score');
-    $('.header .penalty').hide();
+    if (isIoi(data.rule)) $('.header .penalty').text('Penalty (min)');
+    else $('.header .penalty').hide();
   }
 
   const teams = data.teams.map((v) => ({

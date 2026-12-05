@@ -45,4 +45,24 @@ export interface ResolverInput {
     score?: number;
     time: number;
   }[];
-} 
+}
+
+export interface IoiDisplayTeam {
+  id: string;
+  name: string;
+  avatar: string;
+  institution: string;
+  rank: number;
+  score: number;
+  penalty: number;
+  problems: { id: string, score?: number, verdict?: string }[];
+}
+
+export interface IoiBoardUpdate {
+  id: string;
+  problem: string;
+  phase: 'pending' | 'final' | 'frozen';
+  verdict?: string;
+  score?: number;
+  team: IoiDisplayTeam;
+}
