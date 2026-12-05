@@ -1,38 +1,47 @@
 diff --git a/packages/hydrooj/locales/zh.yaml b/packages/hydrooj/locales/zh.yaml
-index dd1ac33..24cc375 100644
+index dd1ac33..fd1d8dc 100644
 --- a/packages/hydrooj/locales/zh.yaml
 +++ b/packages/hydrooj/locales/zh.yaml
-@@ -328,6 +328,8 @@ Edit: 编辑
+@@ -328,6 +328,11 @@ Edit: 编辑
  Email Visibility: Email 可见性
  Email: 电子邮件
  Enabled: 开启
 +Enable IOI penalty: 启用 IOI 罚时
 +Break ties in total score by penalty time: 总分相同的选手按罚时排序
++Gold medal count: 金牌人数
++Silver medal count: 银牌人数
++Bronze medal count: 铜牌人数
  End at: 结束于
  End Date: 结束日期
  End Time: 结束时间
 diff --git a/packages/hydrooj/locales/zh_TW.yaml b/packages/hydrooj/locales/zh_TW.yaml
-index e3dbc64..55dc455 100644
+index e3dbc64..58d948a 100644
 --- a/packages/hydrooj/locales/zh_TW.yaml
 +++ b/packages/hydrooj/locales/zh_TW.yaml
-@@ -324,6 +324,8 @@ Effects only when Difficulty is not 'Use algorithm calculated'.: 僅當難度不
+@@ -324,6 +324,11 @@ Effects only when Difficulty is not 'Use algorithm calculated'.: 僅當難度不
  Email Visibility: Email 可見性
  Email: 電子郵件
  Enabled: 開啟
 +Enable IOI penalty: 啟用 IOI 罰時
 +Break ties in total score by penalty time: 總分相同的選手按罰時排序
++Gold medal count: 金牌人數
++Silver medal count: 銀牌人數
++Bronze medal count: 銅牌人數
  End at: 結束於
  End Date: 結束日期
  End Time: 結束時間
 diff --git a/packages/hydrooj/src/handler/contest.ts b/packages/hydrooj/src/handler/contest.ts
-index 776841d..8429dcc 100644
+index 776841d..359d134 100644
 --- a/packages/hydrooj/src/handler/contest.ts
 +++ b/packages/hydrooj/src/handler/contest.ts
-@@ -465,12 +465,13 @@ export class ContestEditHandler extends Handler {
+@@ -465,12 +465,17 @@ export class ContestEditHandler extends Handler {
      @param('keepScoreboardHidden', Types.Boolean)
      @param('allowTeam', Types.Boolean)
      @param('langs', Types.CommaSeperatedArray, true)
 +    @param('ioiPenalty', Types.Boolean, true)
++    @param('ioiGoldMedals', Types.UnsignedInt, true)
++    @param('ioiSilverMedals', Types.UnsignedInt, true)
++    @param('ioiBronzeMedals', Types.UnsignedInt, true)
      async postUpdate(
          domainId: string, tid: ObjectId, beginAtDate: string, beginAtTime: string, duration: number,
          title: string, content: string, rule: string, _pids: string, rated = false,
@@ -40,43 +49,57 @@ index 776841d..8429dcc 100644
          contestDuration: number = null, maintainer: number[] = [], allowViewCode = false, allowPrint = false,
 -        keepScoreboardHidden = false, allowTeam = false, langs: string[] = [],
 +        keepScoreboardHidden = false, allowTeam = false, langs: string[] = [], ioiPenalty = false,
++        ioiGoldMedals?: number, ioiSilverMedals?: number, ioiBronzeMedals?: number,
      ) {
          if (!Object.keys(contest.RULES).includes(rule) || contest.RULES[rule].hidden) throw new ValidationError('rule');
          if (autoHide) this.checkPerm(PERM.PERM_EDIT_PROBLEM);
-@@ -487,6 +488,7 @@ export class ContestEditHandler extends Handler {
+@@ -484,9 +489,19 @@ export class ContestEditHandler extends Handler {
+         const lockAt = lock ? moment(endAt).add(-lock, 'minutes').toDate() : null;
+         if (lockAt && contestDuration) throw new ValidationError('lockAt', 'duration');
+         await problem.getList(domainId, pids, this.user.hasPerm(PERM.PERM_VIEW_PROBLEM_HIDDEN) || this.user._id, true);
++        const previousMedals = this.tdoc?.ioiMedals;
++        const ioiOptions = rule === 'ioi' ? {
++            ioiPenalty,
++            ioiMedals: {
++                gold: ioiGoldMedals ?? previousMedals?.gold ?? 0,
++                silver: ioiSilverMedals ?? previousMedals?.silver ?? 0,
++                bronze: ioiBronzeMedals ?? previousMedals?.bronze ?? 0,
++            },
++        } : {};
          if (tid) {
              await contest.edit(domainId, tid, {
                  title, content, rule, beginAt, endAt, pids, rated, duration: contestDuration,
-+                ...(rule === 'ioi' ? { ioiPenalty } : {}),
++                ...ioiOptions,
              });
              if (this.tdoc.beginAt !== beginAt || this.tdoc.endAt !== endAt
                  || diffArray(this.tdoc.pids, pids) || this.tdoc.rule !== rule
-@@ -494,7 +496,10 @@ export class ContestEditHandler extends Handler {
+@@ -494,7 +509,10 @@ export class ContestEditHandler extends Handler {
                  await contest.recalcStatus(domainId, this.tdoc.docId);
              }
          } else {
 -            tid = await contest.add(domainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, { duration: contestDuration });
 +            tid = await contest.add(domainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, {
 +                duration: contestDuration,
-+                ...(rule === 'ioi' ? { ioiPenalty } : {}),
++                ...ioiOptions,
 +            });
          }
          const task = {
              type: 'schedule', subType: 'contest', domainId, tid,
 diff --git a/packages/hydrooj/src/interface.ts b/packages/hydrooj/src/interface.ts
-index c478e1d..7238fa8 100644
+index c478e1d..d4b3227 100644
 --- a/packages/hydrooj/src/interface.ts
 +++ b/packages/hydrooj/src/interface.ts
-@@ -279,6 +279,7 @@ export interface Tdoc extends Document {
+@@ -279,6 +279,8 @@ export interface Tdoc extends Document {
 
      // For contest
      lockAt?: Date;
 +    ioiPenalty?: boolean;
++    ioiMedals?: { gold: number, silver: number, bronze: number };
      unlocked?: boolean;
      autoHide?: boolean;
      balloon?: Record<number, string | { color: string, name: string }>;
 diff --git a/packages/hydrooj/src/model/contest.ts b/packages/hydrooj/src/model/contest.ts
-index 089ef5a..2dcf87e 100644
+index 089ef5a..b379763 100644
 --- a/packages/hydrooj/src/model/contest.ts
 +++ b/packages/hydrooj/src/model/contest.ts
 @@ -18,13 +18,16 @@ import bus from '../service/bus';
@@ -165,30 +188,38 @@ index 089ef5a..2dcf87e 100644
      applyProjection(_, rdoc) {
          return rdoc;
      },
-@@ -834,6 +861,7 @@ export async function add(
+@@ -834,6 +861,10 @@ export async function add(
  ) {
      if (!RULES[rule]) throw new ValidationError('rule');
      if (beginAt >= endAt) throw new ValidationError('beginAt', 'endAt');
-+    if (rule !== 'ioi') delete data.ioiPenalty;
++    if (rule !== 'ioi') {
++        delete data.ioiPenalty;
++        delete data.ioiMedals;
++    }
      Object.assign(data, {
          content, owner, title, rule, beginAt, endAt, pids, attend: 0,
      });
-@@ -850,9 +878,13 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>)
+@@ -850,9 +881,18 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>)
      if ($set.rule && !RULES[$set.rule]) throw new ValidationError('rule');
      const tdoc = await document.get(domainId, document.TYPE_CONTEST, tid);
      if (!tdoc) throw new ContestNotFoundError(domainId, tid);
 +    const hadIoiPenalty = hasIoiPenalty(tdoc);
      await bus.parallel('contest/before-edit', tdoc, $set);
-+    const clearIoiPenalty = ($set.rule ?? tdoc.rule) !== 'ioi' && ('ioiPenalty' in tdoc || 'ioiPenalty' in $set);
-+    if (clearIoiPenalty) delete $set.ioiPenalty;
++    const $unset: { ioiPenalty?: 1, ioiMedals?: 1 } = {};
++    if (($set.rule ?? tdoc.rule) !== 'ioi') {
++        for (const key of ['ioiPenalty', 'ioiMedals'] as const) {
++            if (key in tdoc || key in $set) $unset[key] = 1;
++            delete $set[key];
++        }
++    }
      RULES[$set.rule || tdoc.rule].check(Object.assign(tdoc, $set));
 -    const res = await document.set(domainId, document.TYPE_CONTEST, tid, $set);
-+    const res = await document.set(domainId, document.TYPE_CONTEST, tid, $set, clearIoiPenalty ? { ioiPenalty: 1 } : undefined);
++    const res = await document.set(domainId, document.TYPE_CONTEST, tid, $set, $unset);
 +    if (hadIoiPenalty || hasIoiPenalty(res)) bus.broadcast('contest/ioi-penalty-config', res);
      await bus.parallel('contest/edit', res);
      return res;
  }
-@@ -945,7 +977,13 @@ export async function updateStatus(
+@@ -945,7 +985,13 @@ export async function updateStatus(
      }, 'rid');
      const journal = _getStatusJournal(tsdoc);
      const stats = RULES[tdoc.rule].stat(tdoc, journal);
@@ -203,7 +234,7 @@ index 089ef5a..2dcf87e 100644
  }
 
  export async function getListStatus(domainId: string, uid: number, tids: ObjectId[]) {
-@@ -1238,6 +1276,10 @@ global.Hydro.model.contest = {
+@@ -1238,6 +1284,10 @@ global.Hydro.model.contest = {
      isOngoing,
      isDone,
      isLocked,
@@ -324,10 +355,10 @@ index 858bfdf..1dd4bb1 100644
      'contest/scoreboard': (tdoc: Tdoc, rows: ScoreboardRow[], udict: BaseUserDict, pdict: ProblemDict) => VoidReturn;
      'contest/balloon': (domainId: string, tid: ObjectId, bdoc: ContestBalloonDoc) => VoidReturn;
 diff --git a/packages/ui-default/templates/contest_edit.html b/packages/ui-default/templates/contest_edit.html
-index 0d5bdda..b43a1aa 100644
+index 0d5bdda..6e71701 100644
 --- a/packages/ui-default/templates/contest_edit.html
 +++ b/packages/ui-default/templates/contest_edit.html
-@@ -195,6 +195,17 @@
+@@ -195,6 +195,28 @@
                row:false
              }) }}
              </div>
@@ -341,6 +372,17 @@ index 0d5bdda..b43a1aa 100644
 +              disabled:true,
 +              row:false
 +            }) }}
++            {% for medal in [['ioiGoldMedals', 'Gold medal count', 'gold'], ['ioiSilverMedals', 'Silver medal count', 'silver'], ['ioiBronzeMedals', 'Bronze medal count', 'bronze']] %}
++            {{ form.form_text({
++              columns:4,
++              label:medal[1],
++              name:medal[0],
++              type:'number',
++              value:tdoc.ioiMedals[medal[2]]|default(0),
++              disabled:true,
++              row:false
++            }) }}
++            {% endfor %}
 +            </div>
              <div style="display: none" class="contest-rule-settings contest-rule--acm contest-rule--ioi">
              {{ form.form_text({

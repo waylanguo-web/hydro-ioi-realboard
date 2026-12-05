@@ -24,6 +24,7 @@
 export interface ResolverInput {
   name: string;
   rule: string;
+  ioiMedals?: { gold: number, silver: number, bronze: number };
   duration: number;
   frozen: number;
   penalty: number;

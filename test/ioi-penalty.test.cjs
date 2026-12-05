@@ -158,10 +158,16 @@ test('Hydro broadcasts only finalized IOI attempts and clears the flag on rule c
   assert.equal(notifications[0][1][0].score, 70);
   assert.equal(status.journal[0].score, 70);
 
+  await ContestModel.edit('test', tid, { ioiMedals: { gold: 0, silver: 2, bronze: 3 } });
+  assert.deepEqual(contestDoc.ioiMedals, { gold: 0, silver: 2, bronze: 3 });
+  await ContestModel.edit('test', tid, { title: 'Updated IOI' });
+  assert.deepEqual(contestDoc.ioiMedals, { gold: 0, silver: 2, bronze: 3 });
+
   await ContestModel.edit('test', tid, { rule: 'acm' });
   assert.equal('ioiPenalty' in contestDoc, false);
-  assert.equal(notifications[1][0], 'contest/ioi-penalty-config');
-  assert.equal(notifications[1][1][0].rule, 'acm');
+  assert.equal('ioiMedals' in contestDoc, false);
+  assert.equal(notifications.at(-1)[0], 'contest/ioi-penalty-config');
+  assert.equal(notifications.at(-1)[1][0].rule, 'acm');
 });
 
 test('Realboard gates IOI and streams authoritative pending, final, frozen and rejudged rows', async (t) => {
@@ -175,6 +181,11 @@ test('Realboard gates IOI and streams authoritative pending, final, frozen and r
   assert.equal(view.checker.call({ tdoc: contest({ ioiPenalty: false }) }), false);
   assert.equal(view.checker.call({ tdoc: contest({ rule: 'acm', ioiPenalty: false }) }), true);
   await assert.rejects(view.display({ tdoc: contest({ ioiPenalty: false }) }), ForbiddenError);
+  const page = { user: { own: () => true }, response: {}, translate: (value) => value };
+  await view.display.call(page, { tdoc: contest({ ioiMedals: { gold: 1, silver: 2, bronze: 3 } }) });
+  assert.deepEqual(page.response.body.payload.ioiMedals, { gold: 1, silver: 2, bronze: 3 });
+  await view.display.call(page, { tdoc: contest() });
+  assert.deepEqual(page.response.body.payload.ioiMedals, { gold: 0, silver: 0, bronze: 0 });
 
   const makeConnection = () => {
     const ws = new Connection({ HydroContext: { args: {} }, session: {} }, global.app);

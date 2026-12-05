@@ -79,6 +79,7 @@ export function apply(ctx: Context) {
                     payload: {  
                         name: tdoc.title,  
                         rule: tdoc.rule,
+                        ...(tdoc.rule === 'ioi' ? { ioiMedals: tdoc.ioiMedals ?? { gold: 0, silver: 0, bronze: 0 } } : {}),
                         duration: Math.floor((new Date(tdoc.endAt).getTime() - new Date(tdoc.beginAt).getTime()) / 1000),  
                         frozen: Math.floor((new Date(tdoc.lockAt).getTime() - new Date(tdoc.beginAt).getTime()) / 1000),
                         penalty: 20,
