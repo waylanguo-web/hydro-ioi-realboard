@@ -21,17 +21,25 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import moment from 'moment';
 import {
-    avatar, ContestModel, Context, db, findFileSync,
-    ForbiddenError, fs, ObjectId, parseTimeMS, PERM, ProblemConfig, ProblemModel,
-    STATUS, STATUS_SHORT_TEXTS, STATUS_TEXTS, Time, UserModel, Zip,
-    Logger, ConnectionHandler, param, Types, subscribe,server,router
+    avatar, ConnectionHandler, ContestModel, Context, db, ForbiddenError, Logger, ObjectId,
+    param, PERM, RecordModel, STATUS_SHORT_TEXTS, subscribe, Time, Types, UserModel,
 } from 'hydrooj';
 import _ from 'lodash'; // 导入 lodash  
 import { ResolverInput } from './interface';
+import { IoiBoard, isPendingSubmission } from './ioi-board';
+import type { IoiSubmission } from './ioi-board';
 
 const logger = new Logger('realboard');
+const supportedRules = ['acm', 'oi', 'ioi', 'leduo', 'icpc'];
+type Contest = Awaited<ReturnType<typeof ContestModel.get>>;
+type Submission = NonNullable<Awaited<ReturnType<typeof RecordModel.get>>>;
+
+function supportsRealboard(tdoc: Contest) {
+    return supportedRules.includes(tdoc.rule) && (tdoc.rule !== 'ioi'
+        || (typeof ContestModel.getIoiPenaltyStanding === 'function' && tdoc.ioiPenalty === true));
+}
+
 // 房间连接表
 const rooms: Map<string, Set<any>> = new Map();
 
@@ -40,18 +48,19 @@ export function apply(ctx: Context) {
     ctx.inject(['scoreboard'], ({ scoreboard }) => {  
         scoreboard.addView('realboard', 'Realboard', { tdoc: 'tdoc' }, {  
             async display({ tdoc }) {  
+                if (!supportsRealboard(tdoc)) throw new ForbiddenError('Realboard is disabled for this contest');
                 logger.info('realboard: display tdoc', { tdoc: tdoc, _id: tdoc._id, docId: tdoc.docId });    
   
                 logger.info('realboard: 生成实时榜单数据');  
                 if (!this.user.own(tdoc) && ContestModel.isLocked(tdoc)) this.checkPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);  
-                const teams = await ContestModel.getMultiStatus(tdoc.domainId, { docId: tdoc.docId }).toArray();  
+                const teams = tdoc.rule === 'ioi' ? [] : await ContestModel.getMultiStatus(tdoc.domainId, { docId: tdoc.docId }).toArray();
                 const udict = await UserModel.getList(tdoc.domainId, teams.map((i) => i.uid));  
                 const teamIds: Record<number, number> = {};  
                 for (let i = 1; i <= teams.length; i++) teamIds[teams[i - 1].uid] = i;  
                 const time = (t: ObjectId) => Math.floor((t.getTimestamp().getTime() - tdoc.beginAt.getTime()) / Time.second);  
                 const pid = (i: number) => String.fromCharCode(65 + i);  
                 const unknownSchool = this.translate('Unknown School');  
-                const submissions = teams.flatMap((i) => {  
+                const submissions = teams.flatMap((i) => {
                     if (!i.journal) return [];  
                     return i.journal.filter((s) => tdoc.pids.includes(s.pid)).map((s) => ({ ...s, uid: i.uid }));  
                 });  
@@ -72,7 +81,7 @@ export function apply(ctx: Context) {
                         rule: tdoc.rule,
                         duration: Math.floor((new Date(tdoc.endAt).getTime() - new Date(tdoc.beginAt).getTime()) / 1000),  
                         frozen: Math.floor((new Date(tdoc.lockAt).getTime() - new Date(tdoc.beginAt).getTime()) / 1000),
-                        penalty: tdoc.rule?.penalty || 20,
+                        penalty: 20,
                         problems: tdoc.pids.map((i, n) => ({ name: pid(n), id: i.toString() })),  
                         teams: teams.map((t) => ({  
                             id: t.uid.toString(),  
@@ -88,16 +97,22 @@ export function apply(ctx: Context) {
 
                 logger.info('display 执行完毕');
             },  
-            supportedRules: ['acm', 'oi', 'ioi', 'leduo', 'icpc'],  
+            supportedRules,
+            checker() { return supportsRealboard(this.tdoc); },
         });  
     });  
 
     // WebSocket连接处理器
     class RealboardConnectionHandler extends ConnectionHandler {
         cid: string;
-        tdoc: ContestModel;
+        tdoc: Contest;
         queue: Map<string, () => Promise<any>> = new Map();
-        throttleQueueClear: () => void;
+        throttleQueueClear: ReturnType<typeof _.throttle>;
+        private ioiBoard?: IoiBoard;
+        private ioiReady = false;
+        private ioiClosed = false;
+        private ioiJobs = Promise.resolve();
+        private ioiBeforeSync: { record: IoiSubmission, revision?: number }[] = [];
 
         @param('cid', Types.String)
         async prepare(domainId: string, cid: string) {
@@ -150,6 +165,7 @@ export function apply(ctx: Context) {
                     logger.error('realboard: 用户对象未加载', { userId: this.user?._id });    
                     throw new ForbiddenError('User object not loaded');    
                 }  
+                if (!supportsRealboard(this.tdoc)) throw new ForbiddenError('Realboard is disabled for this contest');
                     
                 
                 if (!this.user.own(this.tdoc) && ContestModel.isLocked(this.tdoc)) {  
@@ -168,7 +184,16 @@ export function apply(ctx: Context) {
                     throw new ForbiddenError('Contest misconfiguration: missing start time');  
                 }  
                 
-                this.cid = cid;  
+                this.cid = this.tdoc.docId.toString();
+                if (this.tdoc.rule === 'ioi') {
+                    if (!this.user.hasPerm(PERM.PERM_VIEW_CONTEST_SCOREBOARD)
+                        || (!this.user.own(this.tdoc) && ContestModel.isNotStarted(this.tdoc))
+                        || !ContestModel.canShowScoreboard.call(this, this.tdoc)) {
+                        throw new ForbiddenError('Permission denied to view this scoreboard');
+                    }
+                    this.ioiBoard = new IoiBoard(this.tdoc, this.translate('Unknown School'));
+                    return;
+                }
                 this.throttleQueueClear = _.throttle(this.queueClear, 100, { trailing: true });    
                 
                 await this.sendInitialData();  
@@ -215,9 +240,13 @@ export function apply(ctx: Context) {
         }
 
         @subscribe('record/change')
-        async onRecordChange(rdoc: any) {
+        async onRecordChange(rdoc: Submission) {
             try {
-                if (!rdoc.contest || rdoc.contest.toString() !== this.cid) return;
+                if (rdoc.domainId !== this.tdoc.domainId || rdoc.contest?.toString() !== this.cid) return;
+                if (this.ioiBoard) {
+                    if (isPendingSubmission(rdoc)) this.queueIoiSubmission(rdoc);
+                    return;
+                }
                 
                 const submission = this.formatSubmission(rdoc);
                 this.queueSend(submission.id, async () => ({ 
@@ -229,6 +258,64 @@ export function apply(ctx: Context) {
             } catch (e) {
                 logger.error('realboard: 处理记录变更失败', { error: e });
             }
+        }
+
+        @subscribe('contest/ioi-penalty-result')
+        onIoiResult(rdoc: IoiSubmission, revision: number) {
+            if (this.ioiBoard && rdoc.domainId === this.tdoc.domainId && rdoc.contest?.toString() === this.cid) {
+                this.queueIoiSubmission(rdoc, revision);
+            }
+        }
+
+        @subscribe('contest/ioi-penalty-config')
+        onIoiConfig(tdoc: Contest) {
+            if (!this.ioiBoard || tdoc.domainId !== this.tdoc.domainId || tdoc.docId.toString() !== this.cid) return;
+            if (!supportsRealboard(tdoc)) {
+                this.ioiClosed = true;
+                this.conn.close(4001, 'Realboard is disabled for this contest');
+                return;
+            }
+            this.runIoiJob(async () => {
+                this.tdoc = tdoc;
+                this.ioiBoard.contest = tdoc;
+                if (this.ioiReady) await this.ioiBoard.reload();
+            });
+        }
+
+        async message(message: { type?: string }) {
+            if (!this.ioiBoard || message?.type !== 'ioi-sync') return;
+            await this.runIoiJob(async () => {
+                if (this.ioiReady) return;
+                try {
+                    await this.ioiBoard.reload();
+                } catch (error) {
+                    this.conn.close(1011, 'Realboard sync failed');
+                    throw error;
+                }
+                this.ioiReady = true;
+                const buffered = this.ioiBeforeSync;
+                this.ioiBeforeSync = [];
+                for (const { record, revision } of buffered) await this.sendIoiSubmission(record, revision);
+            });
+        }
+
+        private runIoiJob(job: () => Promise<void>) {
+            this.ioiJobs = this.ioiJobs.then(async () => {
+                if (!this.ioiClosed) await job();
+            }).catch((error) => logger.error('realboard: IOI update failed', error));
+            return this.ioiJobs;
+        }
+
+        private queueIoiSubmission(record: IoiSubmission, revision?: number) {
+            this.runIoiJob(async () => {
+                if (!this.ioiReady) this.ioiBeforeSync.push({ record, revision });
+                else await this.sendIoiSubmission(record, revision);
+            });
+        }
+
+        private async sendIoiSubmission(record: IoiSubmission, revision?: number) {
+            const update = await this.ioiBoard.update(record, revision);
+            if (update && !this.ioiClosed) this.send({ type: 'ioi-update', data: update });
         }
 
         formatSubmission(rdoc: any) {
@@ -262,6 +349,9 @@ export function apply(ctx: Context) {
 
         async cleanup() {
             try {
+                this.ioiClosed = true;
+                this.ioiBeforeSync = [];
+                this.throttleQueueClear?.cancel?.();
                 this.queue.clear();
                 logger.info('realboard: 连接清理完成', { cid: this.cid });
             } catch (e) {
@@ -273,4 +363,4 @@ export function apply(ctx: Context) {
     // 注册WebSocket连接 - 使用简化的路径
     ctx.Connection('realboard_conn', '/realboard-conn', RealboardConnectionHandler);
     
-} 
+}

@@ -1,0 +1,347 @@
+diff --git a/packages/hydrooj/locales/zh.yaml b/packages/hydrooj/locales/zh.yaml
+index dd1ac33..24cc375 100644
+--- a/packages/hydrooj/locales/zh.yaml
++++ b/packages/hydrooj/locales/zh.yaml
+@@ -328,6 +328,8 @@ Edit: 编辑
+ Email Visibility: Email 可见性
+ Email: 电子邮件
+ Enabled: 开启
++Enable IOI penalty: 启用 IOI 罚时
++Break ties in total score by penalty time: 总分相同的选手按罚时排序
+ End at: 结束于
+ End Date: 结束日期
+ End Time: 结束时间
+diff --git a/packages/hydrooj/locales/zh_TW.yaml b/packages/hydrooj/locales/zh_TW.yaml
+index e3dbc64..55dc455 100644
+--- a/packages/hydrooj/locales/zh_TW.yaml
++++ b/packages/hydrooj/locales/zh_TW.yaml
+@@ -324,6 +324,8 @@ Effects only when Difficulty is not 'Use algorithm calculated'.: 僅當難度不
+ Email Visibility: Email 可見性
+ Email: 電子郵件
+ Enabled: 開啟
++Enable IOI penalty: 啟用 IOI 罰時
++Break ties in total score by penalty time: 總分相同的選手按罰時排序
+ End at: 結束於
+ End Date: 結束日期
+ End Time: 結束時間
+diff --git a/packages/hydrooj/src/handler/contest.ts b/packages/hydrooj/src/handler/contest.ts
+index 776841d..8429dcc 100644
+--- a/packages/hydrooj/src/handler/contest.ts
++++ b/packages/hydrooj/src/handler/contest.ts
+@@ -465,12 +465,13 @@ export class ContestEditHandler extends Handler {
+     @param('keepScoreboardHidden', Types.Boolean)
+     @param('allowTeam', Types.Boolean)
+     @param('langs', Types.CommaSeperatedArray, true)
++    @param('ioiPenalty', Types.Boolean, true)
+     async postUpdate(
+         domainId: string, tid: ObjectId, beginAtDate: string, beginAtTime: string, duration: number,
+         title: string, content: string, rule: string, _pids: string, rated = false,
+         _code = '', autoHide = false, assign: string[] = [], lock: number = null,
+         contestDuration: number = null, maintainer: number[] = [], allowViewCode = false, allowPrint = false,
+-        keepScoreboardHidden = false, allowTeam = false, langs: string[] = [],
++        keepScoreboardHidden = false, allowTeam = false, langs: string[] = [], ioiPenalty = false,
+     ) {
+         if (!Object.keys(contest.RULES).includes(rule) || contest.RULES[rule].hidden) throw new ValidationError('rule');
+         if (autoHide) this.checkPerm(PERM.PERM_EDIT_PROBLEM);
+@@ -487,6 +488,7 @@ export class ContestEditHandler extends Handler {
+         if (tid) {
+             await contest.edit(domainId, tid, {
+                 title, content, rule, beginAt, endAt, pids, rated, duration: contestDuration,
++                ...(rule === 'ioi' ? { ioiPenalty } : {}),
+             });
+             if (this.tdoc.beginAt !== beginAt || this.tdoc.endAt !== endAt
+                 || diffArray(this.tdoc.pids, pids) || this.tdoc.rule !== rule
+@@ -494,7 +496,10 @@ export class ContestEditHandler extends Handler {
+                 await contest.recalcStatus(domainId, this.tdoc.docId);
+             }
+         } else {
+-            tid = await contest.add(domainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, { duration: contestDuration });
++            tid = await contest.add(domainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, {
++                duration: contestDuration,
++                ...(rule === 'ioi' ? { ioiPenalty } : {}),
++            });
+         }
+         const task = {
+             type: 'schedule', subType: 'contest', domainId, tid,
+diff --git a/packages/hydrooj/src/interface.ts b/packages/hydrooj/src/interface.ts
+index c478e1d..7238fa8 100644
+--- a/packages/hydrooj/src/interface.ts
++++ b/packages/hydrooj/src/interface.ts
+@@ -279,6 +279,7 @@ export interface Tdoc extends Document {
+
+     // For contest
+     lockAt?: Date;
++    ioiPenalty?: boolean;
+     unlocked?: boolean;
+     autoHide?: boolean;
+     balloon?: Record<number, string | { color: string, name: string }>;
+diff --git a/packages/hydrooj/src/model/contest.ts b/packages/hydrooj/src/model/contest.ts
+index 089ef5a..2dcf87e 100644
+--- a/packages/hydrooj/src/model/contest.ts
++++ b/packages/hydrooj/src/model/contest.ts
+@@ -18,13 +18,16 @@ import bus from '../service/bus';
+ import db from '../service/db';
+ import type { Handler } from '../service/server';
+ import { Optional } from '../typeutils';
+-import { PERM, STATUS, STATUS_SHORT_TEXTS } from './builtin';
++import { PERM, STATUS, STATUS_CODES, STATUS_SHORT_TEXTS } from './builtin';
+ import * as document from './document';
++import { compareIoiPenalty, getIoiPenaltyStanding, scaleIoiScore } from './ioiPenalty';
+ import MessageModel from './message';
+ import problem, { ProblemModel } from './problem';
+ import RecordModel from './record';
+ import UserModel, { User } from './user';
+
++export { compareIoiPenalty, getIoiPenaltyStanding, scaleIoiScore } from './ioiPenalty';
++
+ export enum PrintTaskStatus {
+     pending = 'pending',
+     printing = 'printing',
+@@ -80,6 +83,19 @@ export function isLocked(tdoc: Tdoc, time = new Date()) {
+     return tdoc.lockAt < time && !tdoc.unlocked;
+ }
+
++export function hasIoiPenalty(tdoc: Tdoc) {
++    return tdoc.rule === 'ioi' && tdoc.ioiPenalty === true;
++}
++
++async function rankIoiPenalty(tdoc: Tdoc, teams: ContestStatusDoc[], lockAt?: Date) {
++    const standings = teams.map((team) => {
++        const standing = getIoiPenaltyStanding(tdoc, team, lockAt);
++        return { ...team, ...standing, display: standing.detail };
++    });
++    standings.sort(compareIoiPenalty);
++    return await db.ranked(standings, (a, b) => compareIoiPenalty(a, b) === 0);
++}
++
+ export function isExtended(tdoc: Tdoc) {
+     const now = Date.now();
+     return tdoc.penaltySince.getTime() <= now && now < tdoc.endAt.getTime();
+@@ -347,6 +363,7 @@ const oi = buildContestRule({
+             columns.push({ type: 'string', value: _('Student ID') });
+         }
+         columns.push({ type: 'total_score', value: _('Total Score') });
++        if (hasIoiPenalty(tdoc)) columns.push({ type: 'time', value: _('Penalty (Minutes)') });
+         for (let i = 1; i <= tdoc.pids.length; i++) {
+             const pid = tdoc.pids[i - 1];
+             pdict[pid].nAccept = pdict[pid].nSubmit = 0;
+@@ -372,6 +389,7 @@ const oi = buildContestRule({
+         ];
+         const displayScore = (pid: number, score?: number) => {
+             if (typeof score !== 'number') return '-';
++            if (hasIoiPenalty(tdoc)) return scaleIoiScore(tdoc, pid, score);
+             return score * ((tdoc.score?.[pid] || 100) / 100);
+         };
+         if (config.isExport && config.showDisplayName) {
+@@ -381,6 +399,7 @@ const oi = buildContestRule({
+             row.push({ type: 'string', value: udoc.studentId || '' });
+         }
+         row.push({ type: 'total_score', value: (tsdoc.score || 0).toString() });
++        if (hasIoiPenalty(tdoc)) row.push({ type: 'time', value: String(tsdoc.penalty ?? 0) });
+         const accepted = {};
+         for (const s of tsdoc.journal || []) {
+             if (!pdict[s.pid]) continue;
+@@ -430,7 +449,11 @@ const oi = buildContestRule({
+         return row;
+     },
+     async scoreboard(config, _, tdoc, pdict, cursor) {
+-        const rankedTsdocs = await db.ranked(cursor, (a, b) => (a.score || 0) === (b.score || 0));
++        const useIoiPenalty = hasIoiPenalty(tdoc);
++        if (useIoiPenalty && !isLocked(tdoc)) config = { ...config, lockAt: undefined };
++        const rankedTsdocs = useIoiPenalty
++            ? await rankIoiPenalty(tdoc, await cursor.toArray(), config.lockAt)
++            : await db.ranked(cursor, (a, b) => (a.score || 0) === (b.score || 0));
+         const uids = rankedTsdocs.map(([, tsdoc]) => tsdoc.uid);
+         const udict = await getScoreboardUdict(tdoc, rankedTsdocs, uids, config.showDisplayName);
+         const psdict = {};
+@@ -489,6 +512,10 @@ const ioi = buildContestRule({
+     showRecord: (tdoc, now) => now > tdoc.endAt && !isLocked(tdoc),
+     showSelfRecord: () => true,
+     showScoreboard: (tdoc, now) => now > tdoc.beginAt,
++    async ranked(tdoc, cursor) {
++        if (hasIoiPenalty(tdoc)) return await rankIoiPenalty(tdoc, await cursor.toArray());
++        return await oi.ranked(tdoc, cursor);
++    },
+     applyProjection(_, rdoc) {
+         return rdoc;
+     },
+@@ -834,6 +861,7 @@ export async function add(
+ ) {
+     if (!RULES[rule]) throw new ValidationError('rule');
+     if (beginAt >= endAt) throw new ValidationError('beginAt', 'endAt');
++    if (rule !== 'ioi') delete data.ioiPenalty;
+     Object.assign(data, {
+         content, owner, title, rule, beginAt, endAt, pids, attend: 0,
+     });
+@@ -850,9 +878,13 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>)
+     if ($set.rule && !RULES[$set.rule]) throw new ValidationError('rule');
+     const tdoc = await document.get(domainId, document.TYPE_CONTEST, tid);
+     if (!tdoc) throw new ContestNotFoundError(domainId, tid);
++    const hadIoiPenalty = hasIoiPenalty(tdoc);
+     await bus.parallel('contest/before-edit', tdoc, $set);
++    const clearIoiPenalty = ($set.rule ?? tdoc.rule) !== 'ioi' && ('ioiPenalty' in tdoc || 'ioiPenalty' in $set);
++    if (clearIoiPenalty) delete $set.ioiPenalty;
+     RULES[$set.rule || tdoc.rule].check(Object.assign(tdoc, $set));
+-    const res = await document.set(domainId, document.TYPE_CONTEST, tid, $set);
++    const res = await document.set(domainId, document.TYPE_CONTEST, tid, $set, clearIoiPenalty ? { ioiPenalty: 1 } : undefined);
++    if (hadIoiPenalty || hasIoiPenalty(res)) bus.broadcast('contest/ioi-penalty-config', res);
+     await bus.parallel('contest/edit', res);
+     return res;
+ }
+@@ -945,7 +977,13 @@ export async function updateStatus(
+     }, 'rid');
+     const journal = _getStatusJournal(tsdoc);
+     const stats = RULES[tdoc.rule].stat(tdoc, journal);
+-    return await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, tsdoc.rev, { journal, ...stats });
++    const result = await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, tsdoc.rev, { journal, ...stats });
++    if (hasIoiPenalty(tdoc) && !['pending', 'progress'].includes(STATUS_CODES[status])) {
++        bus.broadcast('contest/ioi-penalty-result', {
++            _id: rid, contest: tid, domainId, uid, pid, status, score,
++        }, tsdoc.rev);
++    }
++    return result;
+ }
+
+ export async function getListStatus(domainId: string, uid: number, tids: ObjectId[]) {
+@@ -1238,6 +1276,10 @@ global.Hydro.model.contest = {
+     isOngoing,
+     isDone,
+     isLocked,
++    hasIoiPenalty,
++    compareIoiPenalty,
++    getIoiPenaltyStanding,
++    scaleIoiScore,
+     isExtended,
+     applyProjection,
+     statusText,
+diff --git a/packages/hydrooj/src/model/ioiPenalty.ts b/packages/hydrooj/src/model/ioiPenalty.ts
+new file mode 100644
+index 0000000..6aa8b40
+--- /dev/null
++++ b/packages/hydrooj/src/model/ioiPenalty.ts
+@@ -0,0 +1,63 @@
++import { NORMAL_STATUS } from '@hydrooj/common/status';
++import type { ContestJournalEntry, ContestStat, ContestStatusDoc, Tdoc } from '../interface';
++
++const validStatuses = new Set(NORMAL_STATUS);
++const millisecondsPerMinute = 60_000;
++const minutesPerNonFullScore = 20;
++
++interface ProblemAttempts {
++    best: ContestJournalEntry;
++    latest: number;
++    nonFull: number;
++}
++
++export function scaleIoiScore(tdoc: Tdoc, pid: number, score: number) {
++    const weighted = ((tdoc.score?.[pid] || 100) * score) / 100;
++    return Number(weighted.toPrecision(15));
++}
++
++export function getIoiPenaltyStanding(tdoc: Tdoc, tsdoc: ContestStatusDoc, lockAt?: Date) {
++    const pids = new Set(tdoc.pids);
++    const submissions = new Map((tsdoc.journal || []).map((record) => [record.rid.toHexString(), record]));
++    const problems = new Map<number, ProblemAttempts>();
++    const pending = new Map<number, number>();
++
++    for (const entry of submissions.values()) {
++        if (!pids.has(entry.pid)) continue;
++        const submittedAt = entry.rid.getTimestamp().getTime();
++        if (lockAt && submittedAt > lockAt.getTime()) {
++            pending.set(entry.pid, (pending.get(entry.pid) ?? 0) + 1);
++            continue;
++        }
++        if (!validStatuses.has(entry.status) || !Number.isFinite(entry.score)) continue;
++        const attempts = problems.get(entry.pid) || { best: entry, latest: submittedAt, nonFull: 0 };
++        if (entry.score > attempts.best.score) attempts.best = entry;
++        attempts.latest = Math.max(attempts.latest, submittedAt);
++        if (entry.score < 100) attempts.nonFull++;
++        problems.set(entry.pid, attempts);
++    }
++
++    const detail: ContestStat['detail'] = {};
++    let score = 0;
++    let latest: number | undefined;
++    let nonFull = 0;
++    for (const pid of [...pids].sort((a, b) => a - b)) {
++        const attempts = problems.get(pid);
++        if (attempts) detail[pid] = { ...attempts.best };
++        if (pending.has(pid)) detail[pid] = { ...detail[pid], npending: pending.get(pid) };
++        if (!attempts || attempts.best.score <= 0) continue;
++
++        score += scaleIoiScore(tdoc, pid, attempts.best.score);
++        latest = Math.max(latest ?? attempts.latest, attempts.latest);
++        nonFull += attempts.nonFull;
++    }
++
++    const startAt = (tdoc.duration ? tsdoc.startAt || tdoc.beginAt : tdoc.beginAt).getTime();
++    const penalty = latest === undefined ? 0 : Math.floor((latest - startAt) / millisecondsPerMinute) + nonFull * minutesPerNonFullScore;
++    // Remove floating-point residue so equivalent decimal totals reach the penalty tie-breaker.
++    return { score: Number(score.toPrecision(15)), penalty, detail };
++}
++
++export function compareIoiPenalty(a: { score: number; penalty: number }, b: { score: number; penalty: number }) {
++    return b.score - a.score || a.penalty - b.penalty;
++}
+diff --git a/packages/hydrooj/src/script/rating.ts b/packages/hydrooj/src/script/rating.ts
+index c5a7b42..90212c4 100644
+--- a/packages/hydrooj/src/script/rating.ts
++++ b/packages/hydrooj/src/script/rating.ts
+@@ -60,6 +60,8 @@ export const RpTypes: Record<string, RpDef> = {
+                 .limit(10).toArray() as any;
+             if (contests.length) await report({ message: `Found ${contests.length} contests in ${domainIds[0]}` });
+             for (const tdoc of contests.reverse()) {
++                const useIoiPenalty = contest.hasIoiPenalty(tdoc);
++                if (useIoiPenalty && (!contest.isDone(tdoc) || contest.isLocked(tdoc))) continue;
+                 const start = Date.now();
+                 const query = {
+                     docId: tdoc.docId,
+@@ -68,7 +70,10 @@ export const RpTypes: Record<string, RpDef> = {
+                 if (!await contest.countStatus(tdoc.domainId, query)) continue;
+                 const cursor = contest.getMultiStatus(tdoc.domainId, query).sort(contest.RULES[tdoc.rule].statusSort);
+                 const rankedTsdocs = await contest.RULES[tdoc.rule].ranked(tdoc, cursor);
+-                const users = rankedTsdocs.map((i) => ({ uid: i[1].uid, rank: i[0], old: udict[i[1].uid] }));
++                const users = rankedTsdocs
++                    .filter(([rank]) => !useIoiPenalty || rank > 0)
++                    .map((i) => ({ uid: i[1].uid, rank: i[0], old: udict[i[1].uid] }));
++                if (useIoiPenalty && !users.length) continue;
+                 // FIXME sum(rating.new) always less than sum(rating.old)
+                 for (const udoc of rating(users)) udict[udoc.uid] = udoc.new;
+                 await report({
+diff --git a/packages/hydrooj/src/service/bus.ts b/packages/hydrooj/src/service/bus.ts
+index 858bfdf..1dd4bb1 100644
+--- a/packages/hydrooj/src/service/bus.ts
++++ b/packages/hydrooj/src/service/bus.ts
+@@ -86,6 +86,10 @@ export interface EventMap {
+     'contest/add': (payload: Partial<Tdoc>, id: ObjectId) => VoidReturn;
+     'contest/before-edit': (tdoc: Tdoc, $set: Partial<Tdoc>) => VoidReturn;
+     'contest/edit': (payload: Tdoc) => VoidReturn;
++    'contest/ioi-penalty-config': (payload: Tdoc) => VoidReturn;
++    'contest/ioi-penalty-result': (
++        result: Pick<RecordDoc, '_id' | 'domainId' | 'contest' | 'uid' | 'pid' | 'status' | 'score'>, revision: number,
++    ) => VoidReturn;
+     'contest/list': (query: Filter<Tdoc>, handler: any) => VoidReturn;
+     'contest/scoreboard': (tdoc: Tdoc, rows: ScoreboardRow[], udict: BaseUserDict, pdict: ProblemDict) => VoidReturn;
+     'contest/balloon': (domainId: string, tid: ObjectId, bdoc: ContestBalloonDoc) => VoidReturn;
+diff --git a/packages/ui-default/templates/contest_edit.html b/packages/ui-default/templates/contest_edit.html
+index 0d5bdda..b43a1aa 100644
+--- a/packages/ui-default/templates/contest_edit.html
++++ b/packages/ui-default/templates/contest_edit.html
+@@ -195,6 +195,17 @@
+               row:false
+             }) }}
+             </div>
++            <div style="display: none" class="contest-rule-settings contest-rule--ioi">
++            {{ form.form_checkbox({
++              columns:4,
++              name:'ioiPenalty',
++              value:tdoc['ioiPenalty']|default(false),
++              placeholder:_('Enable IOI penalty'),
++              help_text:_('Break ties in total score by penalty time'),
++              disabled:true,
++              row:false
++            }) }}
++            </div>
+             <div style="display: none" class="contest-rule-settings contest-rule--acm contest-rule--ioi">
+             {{ form.form_text({
+               columns:4,

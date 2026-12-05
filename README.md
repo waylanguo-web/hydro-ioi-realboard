@@ -55,6 +55,25 @@
 4.  使用 `pm2 restart hydrooj` 重启。
 5.  可以在 `acm` 赛制的 `scoreboard` 中看到，请确保您有看到隐藏榜单的权限 `PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD`。
 
+## IOI 罚时滚榜
+
+普通 IOI 比赛开启「启用 IOI 罚时」后，官方榜、HTML/CSV 导出、Realboard 和赛后的 Rating 都按总分降序、罚时升序排名。分数和罚时都相同时并列。ACM 仍使用原来的得题数和罚时规则。
+
+只统计已有正分的题目。罚时等于这些题目最后一次有效递交距开赛的整分钟数，加上非满分有效递交次数乘以 20 分钟。例如，第 10 分钟拿到 0 分，第 35 分 50 秒拿到 40 分，罚时为 `35 + 2 × 20 = 75` 分钟。后来在另一道始终为 0 分的题目上递交不会影响罚时。官方公共榜和 Realboard 在封榜期间都按截至封榜时间的成绩排名。
+
+### 安装核心补丁
+
+IOI 需要先给 Hydro 核心应用 [核心补丁](patches/hydro-ioi-penalty.patch)。补丁以 [Hydro `b4638b5`](https://github.com/hydro-dev/Hydro/commit/b4638b5f6b8e4361b41ca69bc3ce9ffae6128f29) 为基线。从 Hydro 源码根目录执行以下命令，将路径替换为本机插件目录。
+
+```sh
+git apply --check /path/to/hydro-ioi-realboard/patches/hydro-ioi-penalty.patch
+git apply /path/to/hydro-ioi-realboard/patches/hydro-ioi-penalty.patch
+```
+
+按服务器现有方式构建并部署补丁中的 `hydrooj` 核心和 `@hydrooj/ui-default` 模板，更新 Realboard 插件后重启 Hydro。在新建或编辑一场普通 IOI 比赛时勾选「启用 IOI 罚时」，保存后从该场比赛的 Scoreboard 打开 Realboard。已有比赛的提交会按新规则立即重算。
+
+可用 `HYDRO_IOI_PACKAGE=/path/to/Hydro/packages/hydrooj node --test test/ioi-penalty.test.cjs` 运行回归测试。测试使用已安装依赖、已应用补丁的 Hydro 源码和 Node.js 22.15+。
+
 ## ⚙️ 配置项
 
 目前，大部分配置项都在前端代码中以常量的形式定义：
@@ -84,4 +103,4 @@
 
 ## 🤝 贡献
 
-欢迎提交 Issue 和 Pull Request 来改进这个项目。请确保您的贡献也遵循 AGPL-3.0 协议。 
+欢迎提交 Issue 和 Pull Request 来改进这个项目。请确保您的贡献也遵循 AGPL-3.0 协议。
